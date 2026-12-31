@@ -58,6 +58,8 @@ import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -79,6 +81,9 @@ class DiscordChatDeliveryTest {
     private final Map<GameChannel, BaseChannelConfig> channels = new LinkedHashMap<>();
     private final List<String> delivered = new ArrayList<>();
     private final List<String> logged = new ArrayList<>();
+    private DiscordSRVPlayer disconnected;
+    private boolean rejectChannelSend;
+    private boolean rejectConsoleSend;
     private final List<DiscordChatMessagePostEvent> posts = new ArrayList<>();
     private final List<String> mirrored = new ArrayList<>();
     private final List<DestinationConfig> lookups = new ArrayList<>();
@@ -91,9 +96,12 @@ class DiscordChatDeliveryTest {
         whileScheduling.run();
         return timer.future;
     }));
-    private final Console console = fake(Console.class, Map.of(
-            "sendMessage", args -> logged.add(PlainTextComponentSerializer.plainText().serialize((Component) args[0]))
-    ));
+    private final Console console = fake(Console.class, Map.of("sendMessage", args -> {
+        if (rejectConsoleSend) {
+            throw new IllegalStateException("Console unavailable");
+        }
+        return logged.add(PlainTextComponentSerializer.plainText().serialize((Component) args[0]));
+    }));
     private final DiscordSRV server = fake(DiscordSRV.class, Map.of(
             "isReady", args -> true,
             "logger", args -> mock.logger(),
@@ -390,6 +398,96 @@ class DiscordChatDeliveryTest {
     }
 
     @Test
+    void aFailedChatVisibilityCheckSkipsOnlyThatPlayer() {
+        DiscordSRVPlayer unavailable = fake(DiscordSRVPlayer.class, Map.of("isChatVisible", args -> {
+            throw new IllegalStateException("Player disconnected");
+        }));
+        DiscordSRVPlayer visible = player(true);
+        channel("chat", List.of(unavailable, visible, player(false)));
+
+        receive("content");
+
+        assertEquals(List.of(visible), posts.getFirst().getPreEvent().getRecipients());
+        assertEquals(List.of(visible), posts.getFirst().getRecipients());
+    }
+
+    @Test
+    void aPostEventKeepsTheRecipientsThatWereActuallySentTheMessage() {
+        DiscordSRVPlayer recipient = player(true);
+        channel("chat", List.of(recipient));
+        receive("content");
+
+        DiscordChatMessagePostEvent post = posts.getFirst();
+        post.getPreEvent().getRecipients().clear();
+
+        assertEquals(List.of(recipient), post.getRecipients());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void failedTranslationsAndPlayerSendsDoNotPreventLaterDeliveries(boolean translationFails) {
+        DiscordSRVPlayer first = player(true);
+        DiscordSRVPlayer failed = player(true);
+        DiscordSRVPlayer last = player(true);
+        channel("chat", List.of(first, failed, last));
+        if (!translationFails) {
+            disconnected = failed;
+        }
+        events.subscribe(DiscordChatMessagePostProcessEvent.class, event -> {
+            event.setMessage(ComponentUtil.toAPI(Component.translatable("discordsrv.test.message")));
+            event.registerTranslator("test", (component, recipient) -> {
+                if (translationFails && recipient == failed) {
+                    throw new IllegalStateException("Translation unavailable");
+                }
+                return ComponentUtil.fromPlain(recipient == first ? "first" : recipient == last ? "last" : "generic");
+            });
+        });
+
+        receive("content");
+
+        assertEquals(List.of("generic", "first", "last"), delivered);
+        assertEquals(1, posts.size());
+        assertEquals(List.of(first, last), posts.getFirst().getRecipients());
+        assertEquals(List.of(first, failed, last), posts.getFirst().getPreEvent().getRecipients());
+    }
+
+    @Test
+    void consoleFailureDoesNotBlockDirectRecipientsOrThePostEvent() {
+        DiscordSRVPlayer recipient = player(true);
+        channel("chat", List.of(recipient));
+        rejectConsoleSend = true;
+
+        receive("content");
+
+        assertEquals(List.of("chat: content", "chat: content"), delivered);
+        assertEquals(List.of(recipient), posts.getFirst().getRecipients());
+    }
+
+    @Test
+    void independentDirectRecipientsCanStillReceiveWhenChannelSendingFails() {
+        DiscordSRVPlayer recipient = player(true);
+        channel("chat", List.of(recipient));
+        rejectChannelSend = true;
+
+        receive("content");
+
+        assertEquals(List.of("chat: content"), delivered);
+        assertEquals(List.of(recipient), posts.getFirst().getRecipients());
+    }
+
+    @Test
+    void noPostEventWhenBothChannelAndDirectSendsFail() {
+        disconnected = player(true);
+        channel("chat", List.of(disconnected));
+        rejectChannelSend = true;
+
+        receive("content");
+
+        assertTrue(delivered.isEmpty());
+        assertTrue(posts.isEmpty());
+    }
+
+    @Test
     void postEventAndConsoleMatchGenericDeliveryWhilePlayersGetTheirOwnTranslations() {
         DiscordSRVPlayer visible = player(true);
         DiscordSRVPlayer hidden = player(false);
@@ -445,8 +543,18 @@ class DiscordChatDeliveryTest {
                 "getOwnerName", args -> "test",
                 "getChannelName", args -> name,
                 "getRecipients", args -> recipients,
-                "sendMessage", args -> delivered.add(((MinecraftComponent) args[0]).asPlainString()),
-                "sendMessageToPlayer", args -> delivered.add(((MinecraftComponent) args[1]).asPlainString())
+                "sendMessage", args -> {
+                    if (rejectChannelSend) {
+                        throw new IllegalStateException("Channel unavailable");
+                    }
+                    return delivered.add(((MinecraftComponent) args[0]).asPlainString());
+                },
+                "sendMessageToPlayer", args -> {
+                    if (args[0] == disconnected) {
+                        throw new IllegalStateException("Player disconnected");
+                    }
+                    return delivered.add(((MinecraftComponent) args[1]).asPlainString());
+                }
         ));
         ChannelConfig config = new ChannelConfig();
         config.mirroring.usernameFormat = "Mirror";

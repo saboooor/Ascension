@@ -108,7 +108,7 @@ public class DiscordToMinecraftChatModule extends AbstractModule<DiscordSRV> {
             return;
         }
 
-        // Register before lookup: a slow channel integration can race a Discord edit or deletion.
+        // Register before lookup because a slow integration can race a Discord edit or deletion.
         PendingMessage delivery = new PendingMessage(message);
         synchronized (pending) {
             if (isCurrentlyDisabled() || pending.putIfAbsent(delivery.key, delivery) != null) {
@@ -278,7 +278,7 @@ public class DiscordToMinecraftChatModule extends AbstractModule<DiscordSRV> {
         List<DiscordSRVPlayer> recipients = channelRecipients != null ? new ArrayList<>(channelRecipients) : null;
 
         if (recipients != null) {
-            recipients.removeIf(player -> !player.isChatVisible());
+            recipients.removeIf(player -> !canSeeChat(player));
         }
 
         DiscordChatMessagePostProcessEvent postProcessEvent = new DiscordChatMessagePostProcessEvent(event, gameChannel, message, recipients);
@@ -293,31 +293,70 @@ public class DiscordToMinecraftChatModule extends AbstractModule<DiscordSRV> {
         DiscordTranslationRenderer translationRenderer = new DiscordTranslationRenderer(postProcessEvent.getTranslators());
 
         MinecraftComponent genericMessage = ComponentUtil.toAPI(translationRenderer.render(sourceMessage, this));
-        gameChannel.sendMessage(genericMessage);
+        // GameChannel sends to a separate audience from the individually addressed players.
+        boolean channelSent = false;
+        try {
+            gameChannel.sendMessage(genericMessage);
+            channelSent = true;
+        } catch (RuntimeException error) {
+            logger().error("Failed to deliver Discord message to " + describeChannel(gameChannel), error);
+        }
+
+        List<DiscordSRVPlayer> delivered = sendToPlayers(gameChannel, recipients, sourceMessage, translationRenderer);
+        if (!channelSent && (delivered == null || delivered.isEmpty())) {
+            return;
+        }
 
         if (chatConfig.logToConsole) {
-            Component consoleComponent = ComponentUtil.fromAPI(
-                    discordSRV.componentFactory().textBuilder(chatConfig.consoleFormat)
-                            // Member before User
-                            .addContext(discordMessage, member, author, guild, channel, channelConfig, gameChannel)
-                            .addPlaceholder("message", messageComponent)
-                            .addPlaceholder("formatted_message", genericMessage)
-                            .build()
-            );
-            discordSRV.console().sendMessage(consoleComponent);
-        }
-
-        if (recipients != null) {
-            for (DiscordSRVPlayer player : recipients) {
-                Component component = translationRenderer.render(sourceMessage, player);
-                gameChannel.sendMessageToPlayer(player, ComponentUtil.toAPI(component));
+            try {
+                Component consoleComponent = ComponentUtil.fromAPI(
+                        discordSRV.componentFactory().textBuilder(chatConfig.consoleFormat)
+                                // Member before User
+                                .addContext(discordMessage, member, author, guild, channel, channelConfig, gameChannel)
+                                .addPlaceholder("message", messageComponent)
+                                .addPlaceholder("formatted_message", genericMessage)
+                                .build()
+                );
+                discordSRV.console().sendMessage(consoleComponent);
+            } catch (RuntimeException error) {
+                logger().error("Failed to log Discord message in " + describeChannel(gameChannel), error);
             }
         }
-        logger().debug("Sending message from " + author + " to "
-                               + GameChannel.toString(gameChannel) + " and "
-                               + (recipients != null ? recipients.size() : 0) + " players directly");
+        logger().debug("Forwarded message from " + author + " in " + describeChannel(gameChannel)
+                               + " to " + (delivered != null ? delivered.size() : 0) + " players directly");
 
-        discordSRV.eventBus().publish(new DiscordChatMessagePostEvent(postProcessEvent, genericMessage, gameChannel, recipients));
+        discordSRV.eventBus().publish(new DiscordChatMessagePostEvent(postProcessEvent, genericMessage, gameChannel, delivered));
+    }
+
+    private boolean canSeeChat(DiscordSRVPlayer player) {
+        try {
+            return player.isChatVisible();
+        } catch (RuntimeException error) {
+            logger().error("Failed to check chat visibility for " + player, error);
+            return false;
+        }
+    }
+
+    @Nullable
+    private List<DiscordSRVPlayer> sendToPlayers(
+            GameChannel gameChannel, @Nullable List<DiscordSRVPlayer> recipients,
+            Component sourceMessage, DiscordTranslationRenderer renderer
+    ) {
+        if (recipients == null) {
+            return null;
+        }
+
+        List<DiscordSRVPlayer> delivered = new ArrayList<>(recipients.size());
+        for (DiscordSRVPlayer player : recipients) {
+            try {
+                Component component = renderer.render(sourceMessage, player);
+                gameChannel.sendMessageToPlayer(player, ComponentUtil.toAPI(component));
+                delivered.add(player);
+            } catch (RuntimeException error) {
+                logger().error("Failed to deliver Discord message to " + player + " in " + describeChannel(gameChannel), error);
+            }
+        }
+        return delivered;
     }
 
     public static class DiscordTranslationRenderer extends TranslatableComponentRenderer<Object> {
