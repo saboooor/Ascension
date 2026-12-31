@@ -46,7 +46,6 @@ import net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel;
 import net.kyori.adventure.text.Component;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -55,6 +54,7 @@ import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.function.Function;
 
+import static com.discordsrv.common.messageforwarding.MessageTestFixtures.fake;
 import static org.junit.jupiter.api.Assertions.*;
 
 class GameMessageDeliveryTest {
@@ -207,23 +207,6 @@ class GameMessageDeliveryTest {
                 "getGuild", args -> guild,
                 "getAsJDAMessageChannel", args -> jda,
                 "sendMessage", args -> send.apply((SendableDiscordMessage) args[0])
-        ));
-    }
-
-    private static <T> T fake(Class<T> type, Map<String, Function<Object[], ?>> methods) {
-        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (proxy, method, args) ->
-            switch (method.getName()) {
-                case "equals" -> proxy == args[0];
-                case "hashCode" -> System.identityHashCode(proxy);
-                case "toString" -> type.getSimpleName();
-                default -> {
-                    Function<Object[], ?> implementation = methods.get(method.getName());
-                    if (implementation == null) {
-                        throw new AssertionError("Unexpected call to " + method);
-                    }
-                    yield implementation.apply(args);
-                }
-            }
         ));
     }
 }

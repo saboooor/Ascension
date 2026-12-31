@@ -27,6 +27,7 @@ import com.discordsrv.api.discord.entity.channel.DiscordMessageChannel;
 import com.discordsrv.api.discord.entity.guild.DiscordGuild;
 import com.discordsrv.api.discord.entity.guild.DiscordGuildMember;
 import com.discordsrv.api.discord.entity.message.ReceivedDiscordMessage;
+import com.discordsrv.api.eventbus.EventPriorities;
 import com.discordsrv.api.eventbus.Subscribe;
 import com.discordsrv.api.events.discord.message.DiscordMessageDeleteEvent;
 import com.discordsrv.api.events.discord.message.DiscordMessageReceiveEvent;
@@ -37,7 +38,6 @@ import com.discordsrv.api.events.message.preprocess.discord.DiscordChatMessagePr
 import com.discordsrv.api.placeholder.util.PlaceholderReplacer;
 import com.discordsrv.api.player.DiscordSRVPlayer;
 import com.discordsrv.common.DiscordSRV;
-import com.discordsrv.common.abstraction.player.IPlayer;
 import com.discordsrv.common.config.main.channels.DiscordToMinecraftChatConfig;
 import com.discordsrv.common.config.main.channels.base.BaseChannelConfig;
 import com.discordsrv.common.config.main.generic.DiscordUserFilterConfig;
@@ -51,6 +51,7 @@ import net.kyori.adventure.text.TranslatableComponent;
 import net.kyori.adventure.text.renderer.TranslatableComponentRenderer;
 import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.time.Duration;
 import java.util.*;
@@ -155,9 +156,18 @@ public class DiscordToMinecraftChatModule extends AbstractModule<DiscordSRV> {
     }
 
     public static Component convertToComponent(DiscordSRV discordSRV, ReceivedDiscordMessage message, BaseChannelConfig config) {
+        return convertToComponent(discordSRV, message, config, message.getContent());
+    }
+
+    private static Component convertToComponent(
+            DiscordSRV discordSRV, ReceivedDiscordMessage message, BaseChannelConfig config, @Nullable String content
+    ) {
+        if (content == null) {
+            return Component.empty();
+        }
         DiscordToMinecraftChatConfig discordConfig = config.discordToMinecraft;
 
-        PlaceholderReplacer placeholderReplacer = new PlaceholderReplacer(message.getContent());
+        PlaceholderReplacer placeholderReplacer = new PlaceholderReplacer(content);
         placeholderReplacer.replaceAll(ASCII_CONTROL_FILTER, "");
         if (discordConfig.unicodeEmojiBehaviour == DiscordToMinecraftChatConfig.EmojiBehaviour.HIDE) {
             placeholderReplacer.replaceAll(EMOJI_FILTER, "");
@@ -183,7 +193,7 @@ public class DiscordToMinecraftChatModule extends AbstractModule<DiscordSRV> {
         );
     }
 
-    @Subscribe(ignoreCancelled = false, ignoreProcessed = false)
+    @Subscribe(priority = EventPriorities.LAST, ignoreCancelled = false, ignoreProcessed = false)
     public void onDiscordChatMessagePreProcess(DiscordChatMessagePreProcessEvent event) {
         if (checkCancellation(event) || checkProcessor(event)) {
             return;
@@ -226,7 +236,7 @@ public class DiscordToMinecraftChatModule extends AbstractModule<DiscordSRV> {
         }
 
         boolean attachments = !discordMessage.getAttachments().isEmpty() && format.contains("message_attachments");
-        Component messageComponent = convertToComponent(discordSRV, discordMessage, channelConfig);
+        Component messageComponent = convertToComponent(discordSRV, discordMessage, channelConfig, event.getContent());
         if (ComponentUtil.isEmpty(messageComponent) && !attachments) {
             // No sending empty message #2
             logger().debug("Message from " + author + " in " + describeChannel(gameChannel) + " filtered entirely after serialization");
@@ -255,23 +265,25 @@ public class DiscordToMinecraftChatModule extends AbstractModule<DiscordSRV> {
 
         DiscordChatMessagePostProcessEvent postProcessEvent = new DiscordChatMessagePostProcessEvent(event, gameChannel, message, recipients);
         discordSRV.eventBus().publish(postProcessEvent);
-        if (checkCancellation(postProcessEvent)) {
+        // The event bus only tracks who cancelled an event during dispatch.
+        if (postProcessEvent.isCancelled()) {
+            logger().debug("Message from " + author + " in " + describeChannel(gameChannel) + " cancelled during post-processing");
             return;
         }
 
         Component sourceMessage = ComponentUtil.fromAPI(postProcessEvent.getMessage());
         DiscordTranslationRenderer translationRenderer = new DiscordTranslationRenderer(postProcessEvent.getTranslators());
 
-        Component genericMessage = translationRenderer.render(sourceMessage, this /* context is non-null */);
-        gameChannel.sendMessage(ComponentUtil.toAPI(genericMessage));
+        MinecraftComponent genericMessage = ComponentUtil.toAPI(translationRenderer.render(sourceMessage, this));
+        gameChannel.sendMessage(genericMessage);
 
         if (chatConfig.logToConsole) {
             Component consoleComponent = ComponentUtil.fromAPI(
                     discordSRV.componentFactory().textBuilder(chatConfig.consoleFormat)
                             // Member before User
                             .addContext(discordMessage, member, author, guild, channel, channelConfig, gameChannel)
-                            .addPlaceholder("message", genericMessage)
-                            .addPlaceholder("formatted_message", message)
+                            .addPlaceholder("message", messageComponent)
+                            .addPlaceholder("formatted_message", genericMessage)
                             .build()
             );
             discordSRV.console().sendMessage(consoleComponent);
@@ -287,7 +299,7 @@ public class DiscordToMinecraftChatModule extends AbstractModule<DiscordSRV> {
                                + GameChannel.toString(gameChannel) + " and "
                                + (recipients != null ? recipients.size() : 0) + " players directly");
 
-        discordSRV.eventBus().publish(new DiscordChatMessagePostEvent(postProcessEvent, message, gameChannel, recipients));
+        discordSRV.eventBus().publish(new DiscordChatMessagePostEvent(postProcessEvent, genericMessage, gameChannel, recipients));
     }
 
     public static class DiscordTranslationRenderer extends TranslatableComponentRenderer<Object> {
@@ -317,7 +329,7 @@ public class DiscordToMinecraftChatModule extends AbstractModule<DiscordSRV> {
                 return super.renderTranslatable(component, context);
             }
 
-            IPlayer player = context instanceof IPlayer ? (IPlayer) context : null;
+            DiscordSRVPlayer player = context instanceof DiscordSRVPlayer recipient ? recipient : null;
             DiscordTranslator translator = translators.get(parts[1]);
             MinecraftComponent translation = translator != null ? translator.translate(ComponentUtil.toAPI(component), player) : null;
             if (translation != null) {
