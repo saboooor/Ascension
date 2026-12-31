@@ -23,11 +23,11 @@ import com.discordsrv.api.discord.connection.details.DiscordGatewayIntent;
 import com.discordsrv.api.discord.entity.DiscordUser;
 import com.discordsrv.api.discord.entity.channel.DiscordGuildMessageChannel;
 import com.discordsrv.api.discord.entity.channel.DiscordMessageChannel;
-import com.discordsrv.api.discord.entity.channel.DiscordTextChannel;
 import com.discordsrv.api.discord.entity.channel.DiscordThreadChannel;
 import com.discordsrv.api.discord.entity.guild.DiscordGuildMember;
 import com.discordsrv.api.discord.entity.message.DiscordMessageEmbed;
 import com.discordsrv.api.discord.entity.message.ReceivedDiscordMessage;
+import com.discordsrv.api.discord.entity.message.ReceivedDiscordMessage.Attachment;
 import com.discordsrv.api.discord.entity.message.SendableDiscordMessage;
 import com.discordsrv.api.eventbus.Subscribe;
 import com.discordsrv.api.events.discord.message.DiscordMessageDeleteEvent;
@@ -60,6 +60,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 public class DiscordMessageMirroringModule extends AbstractModule<DiscordSRV> {
 
@@ -102,9 +103,10 @@ public class DiscordMessageMirroringModule extends AbstractModule<DiscordSRV> {
 
         ReceivedDiscordMessage message = event.getMessage();
 
+        Sync pending = null;
         List<Task<MirrorOperation>> futures = new ArrayList<>();
-        Map<ReceivedDiscordMessage.Attachment, byte[]> attachments = new LinkedHashMap<>();
-        DiscordMessageEmbed.Builder attachmentEmbed = DiscordMessageEmbed.builder().setDescription("Attachments");
+        // Share downloads across channels, but apply each channel's upload and link settings independently.
+        Map<Attachment, byte[]> downloads = new HashMap<>();
 
         for (Map.Entry<GameChannel, BaseChannelConfig> entry : channels.entrySet()) {
             BaseChannelConfig baseChannelConfig = entry.getValue();
@@ -123,44 +125,21 @@ public class DiscordMessageMirroringModule extends AbstractModule<DiscordSRV> {
                 continue;
             }
 
-            MirroringConfig.AttachmentConfig attachmentConfig = config.attachments;
-            int maxSize = attachmentConfig.maximumSizeKb * 1000;
-            boolean embedAttachments = attachmentConfig.embedAttachments;
-            if (maxSize >= 0 || embedAttachments) {
-                for (ReceivedDiscordMessage.Attachment attachment : message.getAttachments()) {
-                    if (attachments.containsKey(attachment)) {
-                        continue;
-                    }
-
-                    if (maxSize == 0 || attachment.sizeBytes() <= maxSize) {
-                        Request request = new Request.Builder()
-                                .url(attachment.url())
-                                .get()
-                                .addHeader("Accept", "*/*")
-                                .build();
-
-                        byte[] bytes = null;
-                        try (Response response = discordSRV.httpClient().newCall(request).execute()) {
-                            ResponseBody body = response.body();
-                            if (body != null) {
-                                bytes = body.bytes();
-                            }
-                        } catch (IOException e) {
-                            logger().error("Failed to download attachment for mirroring", e);
-                        }
-                        attachments.put(attachment, bytes);
-                        continue;
-                    }
-
-                    if (!embedAttachments) {
-                        continue;
-                    }
-
-                    attachments.put(attachment, null);
-                    attachmentEmbed.addField(attachment.fileName(), "[link](" + attachment.url() + ")", true);
-                }
+            // Register only eligible messages, before a download or lookup can race a deletion.
+            if (pending == null) {
+                pending = new Sync(getReference(message, config), new ArrayList<>());
+                getCache(event.getChannel().getId()).put(message.getId(), pending);
+            } else if (pending.deleted) {
+                break;
             }
 
+            MirrorAttachments attachments = new MirrorAttachments(
+                    message.getAttachments(), config.attachments, downloads, this::downloadAttachment
+            );
+
+            if (pending.deleted) {
+                break;
+            }
             futures.add(
                     discordSRV.destinations().lookupDestination(channelConfig.destination(), true, false)
                             .thenApply(lookupResult -> {
@@ -168,22 +147,25 @@ public class DiscordMessageMirroringModule extends AbstractModule<DiscordSRV> {
                                     logger().warning(lookupResult.compositeError("Failed to mirror message to some channels"));
                                 }
 
-                                List<MirrorTarget> targets = new ArrayList<>();
-                                for (DiscordGuildMessageChannel messageChannel : lookupResult.channels()) {
-                                    targets.add(new MirrorTarget(messageChannel, config));
-                                }
-                                return new MirrorOperation(message, config, targets);
+                                return new MirrorOperation(config, lookupResult.channels(), attachments);
                             })
             );
         }
 
-        Task.allOf(futures).whenComplete((lists, v) -> {
+        if (pending == null) {
+            return;
+        }
+        Sync sync = pending;
+        Task.allOf(futures).then(operations -> {
             Set<Long> channelIdsHandled = new HashSet<>();
-            for (MirrorOperation operation : lists) {
-                List<Task<MirroredMessage>> mirrorFutures = new ArrayList<>();
-
-                for (MirrorTarget target : operation.targets) {
-                    DiscordGuildMessageChannel mirrorChannel = target.targetChannel;
+            List<Task<Void>> sends = new ArrayList<>();
+            for (MirrorOperation operation : operations) {
+                MirroringConfig config = operation.config;
+                MirrorAttachments attachments = operation.attachments;
+                for (DiscordGuildMessageChannel mirrorChannel : operation.targets) {
+                    if (sync.deleted) {
+                        break;
+                    }
                     long channelId = mirrorChannel.getId();
                     if (channelId == event.getChannel().getId() || channelIdsHandled.contains(channelId)) {
                         continue;
@@ -192,20 +174,12 @@ public class DiscordMessageMirroringModule extends AbstractModule<DiscordSRV> {
 
                     GuildMessageChannel channel = (GuildMessageChannel) mirrorChannel.getAsJDAMessageChannel();
 
-                    MirroringConfig config = target.config;
-                    MirroringConfig.AttachmentConfig attachmentConfig = config.attachments;
-                    int attachmentMaxSize = attachmentConfig.maximumSizeKb * 1000;
-
-                    boolean embedAttachments = attachmentConfig.embedAttachments;
-                    boolean attachAttachments = attachmentMaxSize >= 0;
-                    boolean hasAttachments = !attachments.isEmpty() && (embedAttachments || attachAttachments);
-
                     String missingPermissions = DiscordPermissionUtil.missingPermissionsString(
                             channel,
                             Permission.VIEW_CHANNEL,
                             Permission.MANAGE_WEBHOOKS,
-                            hasAttachments && embedAttachments ? Permission.MESSAGE_EMBED_LINKS : null,
-                            hasAttachments && attachAttachments ? Permission.MESSAGE_ATTACH_FILES : null
+                            attachments.links != null ? Permission.MESSAGE_EMBED_LINKS : null,
+                            !attachments.uploads.isEmpty() ? Permission.MESSAGE_ATTACH_FILES : null
                     );
                     if (missingPermissions != null) {
                         logger().error("Failed to mirror message to " + describeChannel(mirrorChannel) + ": " + missingPermissions);
@@ -213,54 +187,117 @@ public class DiscordMessageMirroringModule extends AbstractModule<DiscordSRV> {
                     }
 
                     SendableDiscordMessage.Builder messageBuilder = convert(message, mirrorChannel, config);
-                    if (messageBuilder.isEmpty() && !hasAttachments) {
+                    attachments.addTo(messageBuilder);
+                    if (messageBuilder.isEmpty()) {
                         logger().debug("Nothing to mirror to " + mirrorChannel + ", skipping");
-                        return;
+                        continue;
                     }
 
-                    if (embedAttachments && !attachmentEmbed.getFields().isEmpty()) {
-                        messageBuilder.addEmbed(attachmentEmbed.build());
+                    sends.add(sendMirror(sync, mirrorChannel, config, messageBuilder.build()));
+                }
+            }
+            return Task.allOf(sends);
+        }).whenComplete((ignored, error) -> {
+            sync.finished = true;
+            forgetIfEmpty(sync);
+            if (error != null) {
+                logger().error("Failed to mirror message", error);
+            }
+        });
+    }
+
+    private Task<Void> sendMirror(
+            Sync sync,
+            DiscordGuildMessageChannel channel,
+            MirroringConfig config,
+            SendableDiscordMessage outgoing
+    ) {
+        Task<ReceivedDiscordMessage> send;
+        try {
+            send = channel.sendMessage(outgoing);
+        } catch (RuntimeException error) {
+            send = Task.failed(error);
+        }
+
+        return send.<Void>thenApply(mirror -> {
+            MessageReference reference = getReference(mirror, config);
+            Cache<Long, Sync> source = mapping.getIfPresent(sync.original.cacheChannelId());
+            if (!sync.register(reference, source, getCache(reference.cacheChannelId()))) {
+                deleteMirror(channel, reference);
+            }
+            return null;
+        }).mapException(t -> {
+            logger().error("Failed to mirror message to " + describeChannel(channel), t);
+            for (InputStream stream : outgoing.getAttachments().keySet()) {
+                try {
+                    stream.close();
+                } catch (IOException ignored) {}
+            }
+            return null;
+        });
+    }
+
+    @Nullable
+    private byte[] downloadAttachment(Attachment attachment) {
+        Request request = new Request.Builder()
+                .url(attachment.url())
+                .get()
+                .addHeader("Accept", "*/*")
+                .build();
+
+        try (Response response = discordSRV.httpClient().newCall(request).execute()) {
+            ResponseBody body = response.body();
+            if (response.isSuccessful() && body != null) {
+                return body.bytes();
+            }
+            logger().error("Failed to download attachment for mirroring: HTTP " + response.code());
+        } catch (IOException e) {
+            logger().error("Failed to download attachment for mirroring", e);
+        }
+        return null;
+    }
+
+    static final class MirrorAttachments {
+
+        private final Map<Attachment, byte[]> uploads = new LinkedHashMap<>();
+        @Nullable
+        private final DiscordMessageEmbed links;
+
+        MirrorAttachments(
+                List<Attachment> attachments,
+                MirroringConfig.AttachmentConfig config,
+                Map<Attachment, byte[]> downloads,
+                Function<Attachment, byte[]> download
+        ) {
+            long maxSize = config.maximumSizeKb * 1000L;
+            DiscordMessageEmbed.Builder embed = DiscordMessageEmbed.builder().setDescription("Attachments");
+            for (Attachment attachment : attachments) {
+                if (maxSize == 0 || (maxSize > 0 && attachment.sizeBytes() <= maxSize)) {
+                    // Remember failed downloads too, so a second mirror won't retry the same file.
+                    if (!downloads.containsKey(attachment)) {
+                        downloads.put(attachment, download.apply(attachment));
                     }
-
-                    List<InputStream> streams = new ArrayList<>();
-                    if (attachAttachments) {
-                        attachments.forEach((attachment, bytes) -> {
-                            if (bytes != null && (attachmentMaxSize == 0 || attachment.sizeBytes() <= attachmentMaxSize)) {
-                                InputStream stream = new ByteArrayInputStream(bytes);
-                                streams.add(stream);
-                                messageBuilder.addAttachment(stream, attachment.fileName());
-                            }
-                        });
+                    byte[] bytes = downloads.get(attachment);
+                    if (bytes != null) {
+                        uploads.put(attachment, bytes);
+                        continue;
                     }
-
-                    Task<MirroredMessage> future =
-                            mirrorChannel.sendMessage(messageBuilder.build())
-                                    .thenApply(msg -> new MirroredMessage(msg, config));
-
-                    mirrorFutures.add(future);
-                    future.whenFailed(t -> {
-                        logger().error("Failed to mirror message to " + describeChannel(mirrorChannel), t);
-                        for (InputStream stream : streams) {
-                            try {
-                                stream.close();
-                            } catch (IOException ignored) {}
-                        }
-                    });
                 }
 
-                Task.allOf(mirrorFutures).whenComplete((messages, t2) -> {
-                    MessageReference reference = getReference(operation.originalMessage, operation.configForOriginalMessage);
-
-                    Map<ReceivedDiscordMessage, MessageReference> references = new LinkedHashMap<>();
-                    references.put(message, reference);
-                    for (MirroredMessage mirroredMessage : messages) {
-                        references.put(mirroredMessage.message, getReference(mirroredMessage));
-                    }
-
-                    putIntoCache(reference, references);
-                });
+                if (config.embedAttachments) {
+                    embed.addField(attachment.fileName(), "[link](" + attachment.url() + ")", true);
+                }
             }
-        }).whenFailed(t -> logger().error("Failed to mirror message", t));
+            links = embed.getFields().isEmpty() ? null : embed.build();
+        }
+
+        void addTo(SendableDiscordMessage.Builder message) {
+            if (links != null) {
+                message.addEmbed(links);
+            }
+            uploads.forEach((attachment, bytes) ->
+                    message.addAttachment(new ByteArrayInputStream(bytes), attachment.fileName()));
+        }
     }
 
     private String describeChannel(DiscordGuildMessageChannel channel) {
@@ -280,7 +317,7 @@ public class DiscordMessageMirroringModule extends AbstractModule<DiscordSRV> {
             return;
         }
 
-        for (MessageReference reference : sync.mirrors) {
+        for (MessageReference reference : sync.snapshot()) {
             DiscordGuildMessageChannel channel = reference.getMessageChannel(discordSRV);
             if (channel == null) {
                 continue;
@@ -300,20 +337,44 @@ public class DiscordMessageMirroringModule extends AbstractModule<DiscordSRV> {
         }
 
         Sync sync = syncs.getIfPresent(event.getMessageId());
-        if (sync == null || sync.original == null || !sync.original.isMatching(event.getChannel())
-                || sync.original.messageId != event.getMessageId()) {
+        if (sync == null || sync.original == null) {
+            return;
+        }
+        if (!sync.original.isMatching(event.getChannel()) || sync.original.messageId != event.getMessageId()) {
+            if (sync.removeCopy(event.getChannel(), event.getMessageId())) {
+                syncs.asMap().remove(event.getMessageId(), sync);
+                forgetIfEmpty(sync);
+            }
             return;
         }
 
-        for (MessageReference reference : sync.mirrors) {
+        List<MessageReference> mirrors = sync.delete();
+        forget(sync.original, sync);
+        for (MessageReference reference : mirrors) {
+            forget(reference, sync);
             DiscordGuildMessageChannel channel = reference.getMessageChannel(discordSRV);
-            if (channel == null) {
-                continue;
+            if (channel != null) {
+                deleteMirror(channel, reference);
             }
-
-            channel.deleteMessageById(reference.messageId, reference.webhookMessage)
-                    .whenFailed(t -> logger().error("Failed to delete mirrored message in " + describeChannel(channel)));
         }
+    }
+
+    private void forgetIfEmpty(Sync sync) {
+        if (sync.finished && sync.isEmpty()) {
+            forget(sync.original, sync);
+        }
+    }
+
+    private void forget(MessageReference reference, Sync sync) {
+        Cache<Long, Sync> channel = mapping.getIfPresent(reference.cacheChannelId());
+        if (channel != null) {
+            channel.asMap().remove(reference.messageId, sync);
+        }
+    }
+
+    private void deleteMirror(DiscordGuildMessageChannel channel, MessageReference reference) {
+        channel.deleteMessageById(reference.messageId, reference.webhookMessage)
+                .whenFailed(t -> logger().error("Failed to delete mirrored message in " + describeChannel(channel)));
     }
 
     @Subscribe
@@ -443,10 +504,6 @@ public class DiscordMessageMirroringModule extends AbstractModule<DiscordSRV> {
         return builder;
     }
 
-    private MessageReference getReference(MirroredMessage message) {
-        return getReference(message.message, message.config);
-    }
-
     private MessageReference getReference(ReceivedDiscordMessage message, MirroringConfig config) {
         return getReference(message.getChannel(), message.getId(), message.isWebhookMessage(), config);
     }
@@ -467,51 +524,77 @@ public class DiscordMessageMirroringModule extends AbstractModule<DiscordSRV> {
 
     private static class MirrorOperation {
 
-        private final ReceivedDiscordMessage originalMessage;
-        private final MirroringConfig configForOriginalMessage;
-        private final List<MirrorTarget> targets;
+        private final MirroringConfig config;
+        private final List<DiscordGuildMessageChannel> targets;
+        private final MirrorAttachments attachments;
 
-        public MirrorOperation(ReceivedDiscordMessage originalMessage, MirroringConfig configForOriginalMessage, List<MirrorTarget> targets) {
-            this.originalMessage = originalMessage;
-            this.configForOriginalMessage = configForOriginalMessage;
+        public MirrorOperation(
+                MirroringConfig config,
+                List<DiscordGuildMessageChannel> targets,
+                MirrorAttachments attachments
+        ) {
+            this.config = config;
             this.targets = targets;
-        }
-
-    }
-
-    private static class MirrorTarget {
-
-        private final DiscordGuildMessageChannel targetChannel;
-        private final MirroringConfig config;
-
-        public MirrorTarget(DiscordGuildMessageChannel targetChannel, MirroringConfig config) {
-            this.targetChannel = targetChannel;
-            this.config = config;
+            this.attachments = attachments;
         }
     }
 
-    private static class MirroredMessage {
-
-        private final ReceivedDiscordMessage message;
-        private final MirroringConfig config;
-
-        public MirroredMessage(ReceivedDiscordMessage message, MirroringConfig config) {
-            this.message = message;
-            this.config = config;
-        }
-    }
-
-    private static class Sync {
+    static final class Sync {
 
         private final MessageReference original;
         private final List<MessageReference> mirrors;
+        private volatile boolean deleted;
+        private volatile boolean finished;
 
         public Sync(MessageReference original, List<MessageReference> mirrors) {
             this.original = original;
             this.mirrors = mirrors;
         }
 
-        public MessageReference getForChannel(DiscordGuildMessageChannel channel) {
+        // Publish the reverse lookup and record the copy under the same lock as deletion.
+        // A late completion is deleted by its caller instead of restoring the mapping.
+        synchronized boolean register(
+                MessageReference mirror,
+                @Nullable Cache<Long, Sync> source,
+                Cache<Long, Sync> destination
+        ) {
+            if (deleted) {
+                return false;
+            }
+            // Expiration alone must neither remove a delivered message nor revive a stale lookup.
+            if (source != null && source.getIfPresent(original.messageId) == this) {
+                mirrors.add(mirror);
+                destination.put(mirror.messageId, this);
+            }
+            return true;
+        }
+
+        synchronized boolean removeCopy(DiscordMessageChannel channel, long messageId) {
+            return mirrors.removeIf(mirror -> mirror.messageId == messageId && mirror.isMatching(channel));
+        }
+
+        synchronized boolean isEmpty() {
+            return mirrors.isEmpty();
+        }
+
+        synchronized List<MessageReference> snapshot() {
+            return List.copyOf(mirrors);
+        }
+
+        synchronized List<MessageReference> delete() {
+            deleted = true;
+            List<MessageReference> copies = snapshot();
+            mirrors.clear();
+            return copies;
+        }
+
+        public synchronized MessageReference getForChannel(DiscordGuildMessageChannel channel) {
+            if (deleted) {
+                return null;
+            }
+            if (original != null && original.isMatching(channel)) {
+                return original;
+            }
             for (MessageReference mirror : mirrors) {
                 if (mirror.isMatching(channel)) {
                     return mirror;
@@ -522,7 +605,7 @@ public class DiscordMessageMirroringModule extends AbstractModule<DiscordSRV> {
 
     }
 
-    private static class MessageReference {
+    static final class MessageReference {
 
         private final long channelId;
         private final long threadId;
@@ -562,27 +645,23 @@ public class DiscordMessageMirroringModule extends AbstractModule<DiscordSRV> {
             this.config = config;
         }
 
-        public DiscordGuildMessageChannel getMessageChannel(DiscordSRV discordSRV) {
-            DiscordTextChannel textChannel = discordSRV.discordAPI().getTextChannelById(channelId);
-            if (textChannel == null) {
-                return null;
-            } else if (threadId == -1) {
-                return textChannel;
-            }
+        long cacheChannelId() {
+            return threadId == -1 ? channelId : threadId;
+        }
 
-            for (DiscordThreadChannel activeThread : textChannel.getActiveThreads()) {
-                if (activeThread.getId() == threadId) {
-                    return activeThread;
-                }
-            }
-            return null;
+        @Nullable
+        public DiscordGuildMessageChannel getMessageChannel(DiscordSRV discordSRV) {
+            DiscordMessageChannel channel = discordSRV.discordAPI().getMessageChannelById(cacheChannelId());
+            return channel instanceof DiscordGuildMessageChannel guildChannel && isMatching(guildChannel)
+                    ? guildChannel
+                    : null;
         }
 
         public boolean isMatching(DiscordMessageChannel channel) {
             return channel instanceof DiscordThreadChannel
                     ? channel.getId() == threadId
                             && ((DiscordThreadChannel) channel).getParentChannel().getId() == channelId
-                    : channel.getId() == channelId;
+                    : threadId == -1 && channel.getId() == channelId;
         }
 
         public boolean isMatching(ReceivedDiscordMessage message) {
