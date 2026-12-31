@@ -55,8 +55,9 @@ import org.jetbrains.annotations.Nullable;
 
 import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
 public class DiscordToMinecraftChatModule extends AbstractModule<DiscordSRV> {
@@ -69,7 +70,9 @@ public class DiscordToMinecraftChatModule extends AbstractModule<DiscordSRV> {
     // https://unicode.org/reports/tr18/#General_Category_Property
     private static final Pattern EMOJI_FILTER = Pattern.compile("\\p{So}");
 
-    private final Map<String, MessageSend> sends = new ConcurrentHashMap<>();
+    // Guard all pending message state with this map's lock. Channel lookups, scheduling
+    // and event publication can invoke other listeners and must run outside the lock.
+    private final Map<String, PendingMessage> pending = new HashMap<>();
 
     public DiscordToMinecraftChatModule(DiscordSRV discordSRV) {
         super(discordSRV, new NamedLogger(discordSRV, "DISCORD_TO_MINECRAFT"));
@@ -105,53 +108,68 @@ public class DiscordToMinecraftChatModule extends AbstractModule<DiscordSRV> {
             return;
         }
 
-        Map<GameChannel, BaseChannelConfig> channels = discordSRV.channelConfig().resolve(event.getChannel());
-        for (Map.Entry<GameChannel, BaseChannelConfig> entry : channels.entrySet()) {
-            GameChannel gameChannel = entry.getKey();
-            BaseChannelConfig config = entry.getValue();
-            if (!config.discordToMinecraft.enabled) {
-                continue;
-            }
-
-            long delayMillis = config.discordToMinecraft.delayMillis;
-            if (delayMillis <= 0) {
-                publishEvent(gameChannel, message);
+        // Register before lookup: a slow channel integration can race a Discord edit or deletion.
+        PendingMessage delivery = new PendingMessage(message);
+        synchronized (pending) {
+            if (isCurrentlyDisabled() || pending.putIfAbsent(delivery.key, delivery) != null) {
                 return;
             }
-
-            String key = getKey(message);
-            MessageSend send = new MessageSend(message, gameChannel, config);
-
-            sends.put(key, send);
-            send.setFuture(discordSRV.scheduler().runLater(() -> processSend(key), Duration.ofMillis(delayMillis)));
         }
-    }
 
-    private void processSend(String key) {
-        MessageSend send = sends.remove(key);
-        if (send != null) {
-            publishEvent(send.getGameChannel(), send.getMessage());
+        try {
+            Map<GameChannel, BaseChannelConfig> channels = discordSRV.channelConfig().resolve(event.getChannel());
+            List<GameChannel> immediate = new ArrayList<>();
+            for (Map.Entry<GameChannel, BaseChannelConfig> entry : channels.entrySet()) {
+                DiscordToMinecraftChatConfig config = entry.getValue().discordToMinecraft;
+                if (!config.enabled) {
+                    continue;
+                }
+
+                if (config.delayMillis <= 0) {
+                    immediate.add(entry.getKey());
+                } else {
+                    delivery.schedule(entry.getKey(), Duration.ofMillis(config.delayMillis));
+                }
+            }
+
+            // Start all moderation delays before synchronous formatting and delivery.
+            immediate.forEach(delivery::publish);
+        } finally {
+            synchronized (pending) {
+                delivery.routing = false;
+                delivery.removeIfDone();
+            }
         }
-    }
-
-    private void publishEvent(GameChannel gameChannel, ReceivedDiscordMessage message) {
-        discordSRV.eventBus().publish(new DiscordChatMessagePreProcessEvent(gameChannel, message));
     }
 
     @Subscribe
     public void onDiscordMessageUpdate(DiscordMessageUpdateEvent event) {
         ReceivedDiscordMessage message = event.getMessage();
-        MessageSend send = sends.get(getKey(message));
-        if (send != null) {
-            send.setMessage(message);
+        String key = getKey(message);
+        synchronized (pending) {
+            PendingMessage delivery = pending.get(key);
+            if (delivery != null) {
+                delivery.message = message;
+            }
         }
     }
 
     @Subscribe
     public void onDiscordMessageDelete(DiscordMessageDeleteEvent event) {
-        MessageSend send = sends.remove(getKey(event.getChannel(), event.getMessageId()));
-        if (send != null) {
-            send.getFuture().cancel(false);
+        String key = getKey(event.getChannel(), event.getMessageId());
+        synchronized (pending) {
+            PendingMessage delivery = pending.remove(key);
+            if (delivery != null) {
+                delivery.cancel();
+            }
+        }
+    }
+
+    @Override
+    public void disable() {
+        synchronized (pending) {
+            pending.values().forEach(PendingMessage::cancel);
+            pending.clear();
         }
     }
 
@@ -351,41 +369,89 @@ public class DiscordToMinecraftChatModule extends AbstractModule<DiscordSRV> {
         return GameChannel.toString(gameChannel);
     }
 
-    public static class MessageSend {
+    // Game channels have separate processing events, while mirroring handles the entire
+    // source once, even when the first attempt finds no targets or its cache entry expires.
+    static final class ChannelEvent extends DiscordChatMessagePreProcessEvent {
 
+        private final AtomicBoolean mirroringStarted;
+
+        private ChannelEvent(GameChannel channel, ReceivedDiscordMessage message, AtomicBoolean mirroringStarted) {
+            super(channel, message);
+            this.mirroringStarted = mirroringStarted;
+        }
+
+        boolean startMirroring() {
+            return mirroringStarted.compareAndSet(false, true);
+        }
+    }
+
+    private final class PendingMessage {
+
+        private final String key;
         private ReceivedDiscordMessage message;
-        private final GameChannel gameChannel;
-        private final BaseChannelConfig config;
-        private ScheduledFuture<?> future;
+        private final Map<GameChannel, ScheduledFuture<?>> timers = new HashMap<>();
+        private final AtomicBoolean mirroringStarted = new AtomicBoolean();
+        private boolean routing = true;
 
-        public MessageSend(ReceivedDiscordMessage message, GameChannel gameChannel, BaseChannelConfig config) {
-            this.message = message;
-            this.gameChannel = gameChannel;
-            this.config = config;
-        }
-
-        public ReceivedDiscordMessage getMessage() {
-            return message;
-        }
-
-        public void setMessage(ReceivedDiscordMessage message) {
+        private PendingMessage(ReceivedDiscordMessage message) {
+            this.key = getKey(message);
             this.message = message;
         }
 
-        public GameChannel getGameChannel() {
-            return gameChannel;
+        private void schedule(GameChannel channel, Duration delay) {
+            synchronized (pending) {
+                if (pending.get(key) != this) {
+                    return;
+                }
+                timers.put(channel, null);
+            }
+
+            ScheduledFuture<?> future;
+            try {
+                future = discordSRV.scheduler().runLater(() -> publish(channel), delay);
+            } catch (RejectedExecutionException error) {
+                synchronized (pending) {
+                    timers.remove(channel);
+                }
+                logger().error("Failed to schedule Discord message for " + describeChannel(channel), error);
+                return;
+            }
+
+            synchronized (pending) {
+                // The timer may already have fired, or the source may have been deleted.
+                if (pending.get(key) == this && timers.containsKey(channel)) {
+                    timers.put(channel, future);
+                } else {
+                    future.cancel(false);
+                }
+            }
         }
 
-        public BaseChannelConfig getConfig() {
-            return config;
+        private void publish(GameChannel channel) {
+            ReceivedDiscordMessage current;
+            synchronized (pending) {
+                if (pending.get(key) != this) {
+                    return;
+                }
+                timers.remove(channel);
+                removeIfDone();
+                current = message;
+            }
+            discordSRV.eventBus().publish(new ChannelEvent(channel, current, mirroringStarted));
         }
 
-        public ScheduledFuture<?> getFuture() {
-            return future;
+        private void removeIfDone() {
+            if (!routing && timers.isEmpty()) {
+                pending.remove(key, this);
+            }
         }
 
-        public void setFuture(ScheduledFuture<?> future) {
-            this.future = future;
+        private void cancel() {
+            for (ScheduledFuture<?> timer : timers.values()) {
+                if (timer != null) {
+                    timer.cancel(false);
+                }
+            }
         }
     }
 }

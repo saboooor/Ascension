@@ -29,6 +29,7 @@ import com.discordsrv.api.discord.entity.message.DiscordMessageEmbed;
 import com.discordsrv.api.discord.entity.message.ReceivedDiscordMessage;
 import com.discordsrv.api.discord.entity.message.ReceivedDiscordMessage.Attachment;
 import com.discordsrv.api.discord.entity.message.SendableDiscordMessage;
+import com.discordsrv.api.eventbus.EventPriorities;
 import com.discordsrv.api.eventbus.Subscribe;
 import com.discordsrv.api.events.discord.message.DiscordMessageDeleteEvent;
 import com.discordsrv.api.events.discord.message.DiscordMessageUpdateEvent;
@@ -90,9 +91,12 @@ public class DiscordMessageMirroringModule extends AbstractModule<DiscordSRV> {
     }
 
     @SuppressWarnings("unchecked")
-    @Subscribe(ignoreCancelled = false)
+    @Subscribe(priority = EventPriorities.LAST, ignoreCancelled = false)
     public <CC extends BaseChannelConfig & IChannelConfig> void onDiscordChatMessageProcessing(DiscordChatMessagePreProcessEvent event) {
         if (checkCancellation(event)) {
+            return;
+        }
+        if (event instanceof DiscordToMinecraftChatModule.ChannelEvent channelEvent && !channelEvent.startMirroring()) {
             return;
         }
 
