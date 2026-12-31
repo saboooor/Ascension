@@ -145,17 +145,9 @@ public class DestinationLookupHelper {
             futures.add(future);
         }
 
-        List<Task<?>> tasks = new ArrayList<>(futures.size());
-
         List<Throwable> errors = new ArrayList<>();
-        Set<Long> idDuplicateCheck = new HashSet<>();
-
-        for (Task<? extends DiscordGuildMessageChannel> task : futures) {
-            tasks.add(task.thenApply(channel -> {
-                synchronized (idDuplicateCheck) {
-                    return idDuplicateCheck.add(channel.getId()) ? channel : null;
-                }
-            }).mapException(t -> {
+        if (!failIfAnyErrors) {
+            futures.replaceAll(task -> task.mapException(t -> {
                 synchronized (errors) {
                     errors.add(t);
                 }
@@ -163,16 +155,12 @@ public class DestinationLookupHelper {
             }));
         }
 
-        return Task.allOf(tasks).thenApply(v -> {
-            List<DiscordGuildMessageChannel> channels = new ArrayList<>(tasks.size());
-
-            for (Task<? extends DiscordGuildMessageChannel> future : futures) {
-                if (!failIfAnyErrors && future.isFailed()) {
-                    continue;
-                }
-
-                DiscordGuildMessageChannel channel = future.join();
-                if (channel != null) {
+        return Task.allOf(futures).thenApply(results -> {
+            // Keep the first configured destination even when thread lookups complete out of order.
+            Set<Long> seen = new HashSet<>();
+            List<DiscordGuildMessageChannel> channels = new ArrayList<>(results.size());
+            for (DiscordGuildMessageChannel channel : results) {
+                if (channel != null && seen.add(channel.getId())) {
                     channels.add(channel);
                 }
             }
