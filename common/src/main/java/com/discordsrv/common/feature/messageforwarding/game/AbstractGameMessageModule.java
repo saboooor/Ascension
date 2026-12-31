@@ -57,10 +57,10 @@ import java.util.Set;
  * Order of operations:
  * - Event (E generic) is received, implementation calls {@link #process(AbstractGameMessagePreProcessEvent, DiscordSRVPlayer, GameChannel)}
  * - {@link IPlayer} and {@link BaseChannelConfig} (uses {@link #mapConfig(AbstractGameMessagePreProcessEvent, BaseChannelConfig)} are resolved, then {@link #forwardToChannel(AbstractGameMessagePreProcessEvent, IPlayer, BaseChannelConfig, GameChannel)} is called
- * - Destinations are looked up and {@link #sendMessageToChannels} gets called ({@link #createPostProcessEvent(AbstractGameMessagePreProcessEvent, IPlayer, List, SendableDiscordMessage)} is called to create the post process event)
+ * - Destinations are looked up and {@link #sendMessageToChannels} gets called
  * - {@link #setPlaceholders(IMessageConfig, AbstractGameMessagePreProcessEvent, SendableDiscordMessage.Formatter)} is called to set any additional placeholders
- * - {@link #sendMessageToChannel(DiscordGuildMessageChannel, SendableDiscordMessage)} is called (once per channel) to send messages to individual channels
- * - {@link #messageSent(AbstractGameMessagePostProcessEvent, Task)} is called with all messages that were sent (if any messages were sent) ({@link #createPostEvent(AbstractGameMessagePostProcessEvent, ReceivedDiscordMessageCluster)} is called to create the post event)
+ * - {@link #sendFormattedMessage} publishes the post-process event and attempts delivery to each channel
+ * - Once all sends finish, {@link #createPostEvent} is called with the successfully delivered messages, if any
  *
  * @param <T> config model
  * @param <PRE> the event indicating a message was received from in-game, of type {@link AbstractGameMessagePreProcessEvent}
@@ -179,7 +179,7 @@ public abstract class AbstractGameMessageModule<
     }
 
     /**
-     * Should call {@link #messageSent(AbstractGameMessagePostProcessEvent, Task)}.
+     * Calls {@link #sendFormattedMessage} once per group of channels sharing a formatted message.
      */
     public Task<Void> sendMessageToChannels(
             T config,
@@ -194,8 +194,15 @@ public abstract class AbstractGameMessageModule<
 
         setPlaceholders(config, event, formatter);
 
-        SendableDiscordMessage discordMessage = formatter
-                .build();
+        return sendFormattedMessage(event, player, channels, formatter.build());
+    }
+
+    protected final Task<Void> sendFormattedMessage(
+            PRE event,
+            IPlayer player,
+            List<DiscordGuildMessageChannel> channels,
+            SendableDiscordMessage discordMessage
+    ) {
         if (discordMessage.isEmpty()) {
             logger().debug("Message from " + player + " skipped, empty after formatting");
             return Task.completed(null);
@@ -204,18 +211,32 @@ public abstract class AbstractGameMessageModule<
         POST postProcessEvent = createPostProcessEvent(event, player, channels, discordMessage);
         if (postProcessEvent != null) {
             discordSRV.eventBus().publish(postProcessEvent);
-            if (checkCancellation(postProcessEvent)) {
+            // The event bus only tracks who cancelled an event while it is being dispatched.
+            if (postProcessEvent.isCancelled()) {
+                logger().debug("Message from " + player + " cancelled during post-processing");
                 return Task.completed(null);
             }
             discordMessage = postProcessEvent.getMessage();
         }
 
-        List<Task<ReceivedDiscordMessage>> futures = new ArrayList<>();
+        List<Task<ReceivedDiscordMessage>> sends = new ArrayList<>(channels.size());
         for (DiscordGuildMessageChannel channel : channels) {
-            futures.add(sendMessageToChannel(channel, discordMessage));
+            Task<ReceivedDiscordMessage> send;
+            try {
+                send = sendMessageToChannel(channel, discordMessage);
+            } catch (RuntimeException error) {
+                send = Task.failed(error);
+            }
+            sends.add(send.whenFailed(t -> {
+                logger().error("Failed to deliver a message to " + describeDestination(channel), t);
+                TestHelper.fail(t);
+            }));
         }
 
-        return messageSent(postProcessEvent, Task.allOf(futures));
+        // Keep the failure visible to callers while still reporting copies delivered to other channels.
+        return Task.allOf(sends)
+                .whenComplete((ignored, error) -> publishDeliveredMessages(postProcessEvent, sends))
+                .thenApply(ignored -> null);
     }
 
     protected final @NotNull Task<ReceivedDiscordMessage> sendMessageToChannel(DiscordGuildMessageChannel channel, SendableDiscordMessage message) {
@@ -239,33 +260,30 @@ public abstract class AbstractGameMessageModule<
             return Task.completed(null);
         }
 
-        return channel.sendMessage(message).whenFailed(t -> {
-            logger().error("Failed to deliver a message to " + describeDestination(channel), t);
-            TestHelper.fail(t);
-        });
+        return channel.sendMessage(message);
     }
 
-    protected Task<Void> messageSent(POST preEvent, Task<List<ReceivedDiscordMessage>> messageFuture) {
-        return Task.allOf(messageFuture).whenSuccessful((messageLists) -> {
-            Set<ReceivedDiscordMessage> messages = new LinkedHashSet<>();
-            for (List<ReceivedDiscordMessage> message : messageLists) {
-                messages.addAll(message);
+    private void publishDeliveredMessages(POST preEvent, List<Task<ReceivedDiscordMessage>> sends) {
+        Set<ReceivedDiscordMessage> messages = new LinkedHashSet<>();
+        for (Task<ReceivedDiscordMessage> send : sends) {
+            if (send.isFailed()) {
+                continue;
             }
+            ReceivedDiscordMessage message = send.join();
+            if (message != null) {
+                messages.add(message);
+            }
+        }
 
-            if (messages.isEmpty()) {
-                // Nothing was delivered
-                return;
-            }
+        if (messages.isEmpty()) {
+            return;
+        }
 
-            logger().debug(messages.size() + " messages delivered");
-            AbstractGameMessagePostEvent<POST> postEvent = createPostEvent(preEvent, new ReceivedDiscordMessageClusterImpl(messages));
-            if (postEvent != null) {
-                discordSRV.eventBus().publish(postEvent);
-            }
-        }).whenFailed(t -> {
-            discordSRV.logger().error("Failed to publish to event bus", t);
-            TestHelper.fail(t);
-        }).thenApply(v -> null);
+        logger().debug(messages.size() + " messages delivered");
+        AbstractGameMessagePostEvent<POST> postEvent = createPostEvent(preEvent, new ReceivedDiscordMessageClusterImpl(messages));
+        if (postEvent != null) {
+            discordSRV.eventBus().publish(postEvent);
+        }
     }
 
     private String describeDestination(DiscordGuildChannel channel) {

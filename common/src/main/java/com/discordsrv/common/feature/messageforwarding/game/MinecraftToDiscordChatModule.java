@@ -22,7 +22,6 @@ import com.discordsrv.api.discord.entity.DiscordUser;
 import com.discordsrv.api.discord.entity.channel.DiscordGuildMessageChannel;
 import com.discordsrv.api.discord.entity.guild.DiscordGuild;
 import com.discordsrv.api.discord.entity.message.AllowedMention;
-import com.discordsrv.api.discord.entity.message.ReceivedDiscordMessage;
 import com.discordsrv.api.discord.entity.message.ReceivedDiscordMessageCluster;
 import com.discordsrv.api.discord.entity.message.SendableDiscordMessage;
 import com.discordsrv.api.eventbus.EventPriorities;
@@ -112,25 +111,8 @@ public class MinecraftToDiscordChatModule extends AbstractGameMessageModule<Mine
             Guild guild = entry.getKey().asJDA();
             Task<SendableDiscordMessage> messageFuture = getMessageForGuild(config, format, guild, message, player, playerLinkedUser, context);
 
-            futures.add(messageFuture.then(discordMessage -> {
-                if (discordMessage.isEmpty()) {
-                    return Task.completed(null);
-                }
-                List<DiscordGuildMessageChannel> channels = entry.getValue();
-
-                GameChatMessagePostProcessEvent postProcessEvent = createPostProcessEvent(event, player, channels, discordMessage);
-                discordSRV.eventBus().publish(postProcessEvent);
-                if (checkCancellation(postProcessEvent)) {
-                    return Task.completed(null);
-                }
-                discordMessage = postProcessEvent.getMessage();
-
-                List<Task<ReceivedDiscordMessage>> messageFutures = new ArrayList<>(channels.size());
-                for (DiscordGuildMessageChannel channel : channels) {
-                    messageFutures.add(sendMessageToChannel(channel, discordMessage));
-                }
-                return messageSent(postProcessEvent, Task.allOf(messageFutures));
-            }));
+            futures.add(messageFuture.then(discordMessage ->
+                    sendFormattedMessage(event, player, entry.getValue(), discordMessage)));
         }
 
         return Task.allOf(futures).thenApply(__ -> null);
